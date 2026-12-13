@@ -8,9 +8,12 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 
 const TOKEN = process.env.GITHUB_TOKEN || ''
 const DEEPSEEK_KEY = process.env.DEEPSEEK_API_KEY || ''
+const AI_BASE_URL = (process.env.AI_BASE_URL || 'https://api.deepseek.com').replace(/\/+$/, '')
+const SESSION_ID = process.env.AI_SESSION_ID || randomUUID()
 // GitHub 用户名：--owner 优先，其次 OWNER 环境变量（工作流中传 github.repository_owner）
 // 注：用公开端点 /users/{owner}/starred 而非 /user/starred——仓库级 GITHUB_TOKEN 无 user 权限，后者会 403
 const OWNER = arg('--owner') || process.env.OWNER || ''
@@ -76,11 +79,13 @@ async function classify(chunk, existingCats) {
   let lastErr
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const res = await fetch('https://api.deepseek.com/chat/completions', {
+      const res = await fetch(`${AI_BASE_URL}/chat/completions`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${DEEPSEEK_KEY}`,
+          'User-Agent': 'star-sorter/1.0',
+          'x-opencode-session': SESSION_ID,
         },
         body: JSON.stringify(body),
       })

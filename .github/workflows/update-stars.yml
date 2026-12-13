@@ -34,6 +34,7 @@ jobs:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           OWNER: ${{ github.repository_owner }}
           AI_MODEL: ${{ vars.AI_MODEL }}
+          AI_BASE_URL: ${{ vars.AI_BASE_URL }}
           PREV_FILE: /tmp/prev-stars.json
 
       # 仅发布 stars.json 到 output 分支（主分支保持源码干净）
