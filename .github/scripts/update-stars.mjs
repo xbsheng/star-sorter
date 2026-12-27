@@ -46,6 +46,26 @@ async function gh(url) {
   return r.json()
 }
 
+function hasText(value) {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function validateClassification(out, chunk) {
+  const remaining = new Set(chunk.map((r) => r.fullName))
+  if (!Array.isArray(out?.categories)) throw new Error('AI 返回格式异常：categories 缺失')
+  for (const c of out.categories) {
+    if (!hasText(c?.nameZh) || !hasText(c.nameEn) || !Array.isArray(c.repos)) {
+      throw new Error('AI 返回格式异常：类别缺少双语名称或仓库列表')
+    }
+    for (const r of c.repos) {
+      if (!hasText(r?.summaryZh) || !hasText(r.summaryEn) || !remaining.delete(r.fullName)) {
+        throw new Error('AI 返回格式异常：仓库重复、不在本批次或缺少双语简介')
+      }
+    }
+  }
+  if (remaining.size) throw new Error(`AI 返回格式异常：缺少 ${remaining.size} 个仓库`)
+}
+
 // chunk 为新增仓库列表；existingCats 为当前类别（AI 应优先复用）
 async function classify(chunk, existingCats) {
   const catList = existingCats.map((c) => ({ nameZh: c.nameZh, nameEn: c.nameEn }))
@@ -93,11 +113,11 @@ async function classify(chunk, existingCats) {
       const j = await res.json()
       const content = String(j.choices?.[0]?.message?.content ?? '').replace(/^```(?:json)?\s*|\s*```$/g, '').trim()
       const out = JSON.parse(content)
-      if (!Array.isArray(out.categories)) throw new Error('AI 返回格式异常')
+      validateClassification(out, chunk)
       return out
     } catch (e) {
       lastErr = e
-      await new Promise((r) => setTimeout(r, 2000 * attempt))
+      if (attempt < 3) await new Promise((r) => setTimeout(r, 2000 * attempt))
     }
   }
   throw lastErr
@@ -118,10 +138,10 @@ async function main() {
       prev = null
     }
   }
-  const prevRepo = new Map() // fullName -> {cat, summaryZh, summaryEn}
+  const previousNames = new Set()
   for (const c of prev?.categories ?? []) {
     for (const r of c.repos) {
-      if (r?.fullName) prevRepo.set(r.fullName, { cat: c.nameZh, summaryZh: r.summaryZh, summaryEn: r.summaryEn })
+      if (r?.fullName) previousNames.add(r.fullName)
     }
   }
 
@@ -138,7 +158,8 @@ async function main() {
   }
   if (!repos.length) throw new Error('没有拉取到任何 star')
 
-  const recs = repos.map((repo) => ({
+  const uniqueRepos = new Map(repos.map((repo) => [repo.full_name, repo]))
+  const recs = [...uniqueRepos.values()].map((repo) => ({
     fullName: repo.full_name,
     description: repo.description ?? null,
     language: repo.language ?? null,
@@ -148,25 +169,27 @@ async function main() {
     updatedAt: repo.pushed_at ?? '',
   }))
 
-  const newRecs = recs.filter((r) => !prevRepo.has(r.fullName))
+  const newRecs = recs.filter((r) => !previousNames.has(r.fullName))
   console.log(`共 ${recs.length} 个 star：新增 ${newRecs.length} 个需 AI 处理，${recs.length - newRecs.length} 个复用已有摘要（仅刷新元数据）`)
 
   // 新增仓库 → AI（按批，附已有类别列表）
-  const existingCats = (prev?.categories ?? []).map((c) => ({ nameZh: c.nameZh, nameEn: c.nameEn }))
+  const existingCats = new Map((prev?.categories ?? []).map(({ nameZh, nameEn }) => [nameZh, nameEn]))
   const newByCat = new Map() // nameZh -> {nameZh, nameEn, repos:[]}
   for (let i = 0; i < newRecs.length; i += CHUNK) {
-    const out = await classify(newRecs.slice(i, i + CHUNK), existingCats)
-    for (const c of out.categories ?? []) {
+    const chunk = newRecs.slice(i, i + CHUNK)
+    const byName = new Map(chunk.map((r) => [r.fullName, r]))
+    const knownCats = [...existingCats].map(([nameZh, nameEn]) => ({ nameZh, nameEn }))
+    const out = await classify(chunk, knownCats)
+    for (const c of out.categories) {
+      if (!c.repos.length) continue
       let slot = newByCat.get(c.nameZh)
       if (!slot) {
-        slot = { nameZh: c.nameZh, nameEn: c.nameEn, repos: [] }
+        if (!existingCats.has(c.nameZh)) existingCats.set(c.nameZh, c.nameEn)
+        slot = { nameZh: c.nameZh, nameEn: existingCats.get(c.nameZh), repos: [] }
         newByCat.set(c.nameZh, slot)
       }
-      for (const r of c.repos ?? []) {
-        const rec = newRecs.find((x) => x.fullName === r.fullName)
-        if (rec && r.summaryZh && r.summaryEn) {
-          slot.repos.push({ ...rec, summaryZh: r.summaryZh, summaryEn: r.summaryEn })
-        }
+      for (const r of c.repos) {
+        slot.repos.push({ ...byName.get(r.fullName), summaryZh: r.summaryZh, summaryEn: r.summaryEn })
       }
     }
     console.log(`  AI 已处理 ${Math.min(i + CHUNK, newRecs.length)}/${newRecs.length} 个新增仓库`)
@@ -174,13 +197,15 @@ async function main() {
 
   // 组装：已有类别保持原顺序（刷新元数据、剔除已取消 star 的仓库）
   const cats = []
+  const currentByName = new Map(recs.map((r) => [r.fullName, r]))
   for (const pc of prev?.categories ?? []) {
-    const repos = pc.repos
-      .map((pr) => {
-        const rec = recs.find((r) => r.fullName === pr.fullName)
-        return rec ? { ...rec, summaryZh: pr.summaryZh, summaryEn: pr.summaryEn } : null
-      })
-      .filter(Boolean)
+    const repos = []
+    for (const pr of pc.repos) {
+      const rec = currentByName.get(pr.fullName)
+      if (!rec) continue
+      currentByName.delete(pr.fullName)
+      repos.push({ ...rec, summaryZh: pr.summaryZh, summaryEn: pr.summaryEn })
+    }
     if (repos.length) cats.push({ nameZh: pc.nameZh, nameEn: pc.nameEn, repos })
   }
   // 新增类别（AI 新建）追加；与已有类别重名则并入
@@ -192,8 +217,6 @@ async function main() {
   }
 
   for (const c of cats) c.repos.sort((a, b) => b.stars - a.stars)
-  const missing = newRecs.length - [...newByCat.values()].reduce((n, c) => n + c.repos.length, 0)
-  if (missing > 0) console.warn(`${missing} 个新增仓库缺少 AI 摘要（将被跳过）`)
   if (!cats.length) throw new Error('分类结果为空')
 
   const data = {
