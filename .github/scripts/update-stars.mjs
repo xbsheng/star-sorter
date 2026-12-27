@@ -127,15 +127,18 @@ async function main() {
   if (!DEEPSEEK_KEY) throw new Error('缺少环境变量 DEEPSEEK_API_KEY')
   if (!OWNER) throw new Error('缺少 GitHub 用户名：传 --owner=<用户名> 或设置 OWNER 环境变量')
 
-  // 上次数据（增量基线）；不存在或解析失败 → 首次运行，全量分类
+  // 只有未指定增量基线时才按首次运行处理。
   let prev = null
-  if (PREV_FILE && fs.existsSync(PREV_FILE)) {
+  if (PREV_FILE) {
     try {
       prev = JSON.parse(fs.readFileSync(PREV_FILE, 'utf8'))
-      if (!Array.isArray(prev.categories)) throw new Error('categories 缺失')
+      if (!Array.isArray(prev?.categories) || !prev.categories.every((c) =>
+        hasText(c?.nameZh) && hasText(c.nameEn) && Array.isArray(c.repos) && c.repos.every((r) =>
+          hasText(r?.fullName) && hasText(r.summaryZh) && hasText(r.summaryEn),
+        ),
+      )) throw new Error('分类或仓库数据格式异常')
     } catch (e) {
-      console.warn(`PREV_FILE 解析失败（${e.message}），按首次运行全量处理`)
-      prev = null
+      throw new Error(`PREV_FILE 读取失败：${e.message}`)
     }
   }
   const previousNames = new Set()

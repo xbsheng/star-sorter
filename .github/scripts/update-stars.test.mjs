@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 const updater = new URL('./update-stars.mjs', import.meta.url).href
 
 // Run the production entry point in a temporary directory with every fetch mocked.
-function run(t, pages, replies, previous) {
+function run(t, pages, replies, previous, { baseline, requireBaseline = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'star-sorter-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const output = join(dir, 'public/data/stars.json')
@@ -16,8 +17,9 @@ function run(t, pages, replies, previous) {
   if (previous) {
     mkdirSync(join(dir, 'public/data'), { recursive: true })
     writeFileSync(output, JSON.stringify(previous))
-    writeFileSync(previousFile, JSON.stringify(previous))
   }
+  if (baseline !== undefined) writeFileSync(previousFile, baseline)
+  else if (previous) writeFileSync(previousFile, JSON.stringify(previous))
 
   const child = spawnSync(process.execPath, ['--input-type=module'], {
     cwd: dir,
@@ -26,7 +28,7 @@ function run(t, pages, replies, previous) {
       OWNER: 'fixture',
       DEEPSEEK_API_KEY: 'fixture',
       AI_BASE_URL: 'https://ai.invalid',
-      PREV_FILE: previousFile,
+      PREV_FILE: previous || requireBaseline ? previousFile : '',
     },
     input: `
       const pages = ${JSON.stringify(pages)}
@@ -59,6 +61,72 @@ function run(t, pages, replies, previous) {
 
 const item = (fullName) => ({ fullName, summaryZh: '中文简介', summaryEn: 'English summary' })
 const category = (repos, nameEn = 'Tools') => ({ nameZh: '工具', nameEn, repos })
+
+test('an explicitly configured missing baseline aborts before fetching', (t) => {
+  const result = run(t, [['fixture/a']], [[category([item('fixture/a')])]], undefined, {
+    requireBaseline: true,
+  })
+  assert.equal(result.status, 1, result.stdout + result.stderr)
+  assert.match(result.stderr, /PREV_FILE/)
+  assert.doesNotMatch(result.stdout, /^PAGE /m)
+})
+
+test('invalid historical baselines preserve the snapshot without fetching', (t) => {
+  const previous = { total: 1, categories: [category([item('fixture/old')])] }
+  for (const baseline of ['', '{', '{"categories":[{"repos":null}]}']) {
+    const result = run(t, [['fixture/a']], [[category([item('fixture/a')])]], previous, { baseline })
+    assert.equal(result.status, 1, result.stdout + result.stderr)
+    assert.match(result.stderr, /PREV_FILE/)
+    assert.doesNotMatch(result.stdout, /^PAGE /m)
+    assert.equal(result.read(), JSON.stringify(previous))
+  }
+})
+
+test('the workflow loader distinguishes an absent branch from an unreadable baseline', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'star-sorter-git-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const origin = join(dir, 'origin')
+  const checkout = join(dir, 'checkout')
+  const baseline = join(dir, 'previous.json')
+  const script = fileURLToPath(new URL('./load-star-baseline.sh', import.meta.url))
+  const git = (cwd, ...args) => {
+    const result = spawnSync('git', args, { cwd, encoding: 'utf8' })
+    assert.equal(result.status, 0, result.stderr)
+  }
+  const load = () => spawnSync('bash', [script, baseline], { cwd: checkout, encoding: 'utf8' })
+
+  mkdirSync(origin)
+  mkdirSync(checkout)
+  git(origin, 'init', '-b', 'main')
+  git(checkout, 'init', '-b', 'main')
+  git(checkout, 'remote', 'add', 'origin', origin)
+  assert.equal(load().status, 0)
+  assert.equal(existsSync(baseline), false)
+
+  git(origin, 'switch', '-c', 'output')
+  const commit = () => git(origin, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgsign=false', 'commit', '-m', 'fixture')
+  writeFileSync(join(origin, 'README'), 'no baseline')
+  git(origin, 'add', 'README')
+  commit()
+  assert.notEqual(load().status, 0)
+
+  mkdirSync(join(origin, 'data'))
+  writeFileSync(join(origin, 'data/stars.json'), '{"categories":[]}')
+  git(origin, 'add', 'data/stars.json')
+  commit()
+  assert.equal(load().status, 0)
+  assert.equal(readFileSync(baseline, 'utf8'), '{"categories":[]}')
+
+  writeFileSync(join(origin, 'stars.json'), '')
+  git(origin, 'add', 'stars.json')
+  commit()
+  assert.equal(load().status, 0)
+  assert.equal(readFileSync(baseline, 'utf8'), '')
+
+  git(checkout, 'remote', 'set-url', 'origin', join(dir, 'missing-origin'))
+  assert.notEqual(load().status, 0)
+})
 
 test('retries incomplete, duplicate or out-of-batch classifications and preserves the snapshot on failure', (t) => {
   const previous = { total: 1, categories: [category([item('fixture/old')])] }

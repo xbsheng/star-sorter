@@ -20,13 +20,11 @@ jobs:
 
       - name: Generate data (GitHub API + AI)
         run: |
-          rm -f /tmp/prev-stars.json
-          git fetch origin output:output 2>/dev/null || true
-          if git rev-parse --verify refs/heads/output >/dev/null 2>&1; then
-            git show output:stars.json > /tmp/prev-stars.json 2>/dev/null \
-              || git show output:data/stars.json > /tmp/prev-stars.json 2>/dev/null \
-              || true
-            [ -s /tmp/prev-stars.json ] && echo "上次数据已加载（增量基线）" || echo "output 分支无历史数据"
+          baseline_dir="$(mktemp -d)"
+          trap 'rm -rf "$baseline_dir"' EXIT
+          bash .github/scripts/load-star-baseline.sh "$baseline_dir/stars.json"
+          if [ -f "$baseline_dir/stars.json" ]; then
+            export PREV_FILE="$baseline_dir/stars.json"
           fi
           node .github/scripts/update-stars.mjs
         env:
@@ -35,7 +33,6 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           AI_MODEL: ${{ vars.AI_MODEL }}
           AI_BASE_URL: ${{ vars.AI_BASE_URL }}
-          PREV_FILE: /tmp/prev-stars.json
 
       # 仅发布 stars.json 到 output 分支（主分支保持源码干净）
       - name: Publish data to output branch
@@ -43,7 +40,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           rm -rf .output
-          git fetch origin output:output 2>/dev/null || true
           if git rev-parse --verify refs/heads/output >/dev/null 2>&1; then
             git worktree add .output output
           else
